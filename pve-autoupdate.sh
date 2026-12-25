@@ -65,9 +65,9 @@ SMTP_USER=""
 SMTP_PASS=""
 TITLE=""
 SETTLE=20                  # seconds to wait before the health check
-APP_DEFAULT=notify         # auto | ask | notify - compose stacks and apps without an own setting
+APP_DEFAULT=ask            # auto | ask | notify - compose stacks and apps without an own setting
 APP_MODES=""               # own setting per app: "uptime-kuma=auto beszel=ask immich=notify"
-PKG_MODE=auto              # auto | ask | notify - system packages inside the guest
+PKG_MODE=ask               # auto | ask | notify - system packages inside the guest
 SNAP_KEEP_DAYS=2           # keep the snapshot of a successful update this many days
 PUSHOVER_TOKEN=""
 PUSHOVER_USER=""
