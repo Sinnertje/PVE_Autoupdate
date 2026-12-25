@@ -49,9 +49,9 @@ INCLUDE_VMS=1              # with GUESTS=all: VMs too (guest agent required)
 UPDATE_HOSTS=0             # update the Proxmox nodes themselves
 UPDATE_SERVICES=1          # Docker stacks + detected apps
 SNAPSHOT=required          # required | optional | off
-REBOOT_GUESTS=1            # reboot guests when an update needs it
+REBOOT_GUESTS=0            # reboot guests when an update needs it
 REBOOT_HOSTS=0             # reboot nodes (one after another in a cluster)
-SCHEDULE="Mon *-*-* 03:00:00"
+SCHEDULE="*-*-* 18:00:00"
 UPDATE_WINDOW=""           # "02:00-05:00": updates and reboots only inside this window (may cross midnight); empty = no limit
 NOTIFY=errors              # never | errors | changes | always
 MAIL_TO=""
@@ -71,7 +71,8 @@ PKG_MODE=ask               # auto | ask | notify - system packages inside the gu
 SNAP_KEEP_DAYS=2           # keep the snapshot of a successful update this many days
 PUSHOVER_TOKEN=""
 PUSHOVER_USER=""
-UPDATE_WINDOWS=1           # Windows VMs: Windows Update via guest agent (needs a reboot to finish)
+APP_REPOS=""               # extra "image=owner/repo" pairs for the release check of fixed versions
+UPDATE_WINDOWS=0           # Windows VMs: Windows Update via guest agent (needs a reboot to finish)
 WIN_UPDATE_TIMEOUT=180     # minutes one Windows Update round may take
 WIN_REBOOT_TIMEOUT=60      # minutes a Windows VM may take to come back after the reboot
 # automatic services that stop on their own - never count as "failed" after an update
@@ -80,7 +81,7 @@ WIN_IGNORE_SERVICES="sppsvc,gupdate,gupdatem,edgeupdate,edgeupdatem,MapsBroker,R
 CONF_VARS="UI_LANG GUESTS EXCLUDE INCLUDE_VMS UPDATE_HOSTS UPDATE_SERVICES SNAPSHOT REBOOT_GUESTS
 REBOOT_HOSTS SCHEDULE UPDATE_WINDOW NOTIFY MAIL_TO MAIL_FROM MAIL_THEME MAIL_TRANSPORT SMTP_HOST SMTP_PORT
 SMTP_SECURITY SMTP_USER SMTP_PASS TITLE SETTLE UPDATE_WINDOWS WIN_UPDATE_TIMEOUT WIN_REBOOT_TIMEOUT
-WIN_IGNORE_SERVICES APP_DEFAULT APP_MODES PKG_MODE SNAP_KEEP_DAYS PUSHOVER_TOKEN PUSHOVER_USER"
+WIN_IGNORE_SERVICES APP_DEFAULT APP_MODES PKG_MODE SNAP_KEEP_DAYS PUSHOVER_TOKEN PUSHOVER_USER APP_REPOS"
 
 # ---------------------------------------------------------------- language
 # L "english" "deutsch" - prints the text in the chosen language
@@ -357,7 +358,8 @@ for _p in apt-get apk dnf yum zypper pacman; do have "$_p" && { PM=$_p; break; }
 case "$PM" in
   apt-get)
     apt-get -o DPkg::Lock::Timeout=600 update -qq >>"$LOG" 2>&1 || REF=$?
-    PKGS=$(apt-get -s -o Dpkg::Options::=--force-confold dist-upgrade 2>>"$LOG" | grep -c '^Inst ')
+    apt-get -s -o Dpkg::Options::=--force-confold dist-upgrade 2>>"$LOG" | grep '^Inst ' > "$W/inst"
+    PKGS=$(grep -c . "$W/inst"); PKGSIG=$(cksum < "$W/inst" | tr -cd '0-9')
     if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ] && allowed system "$PKGMODE"; then
       apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold dist-upgrade >>"$LOG" 2>&1 || UPG=$?
@@ -389,22 +391,32 @@ PKGS=$((PKGS+0))
 
 PKGS=$((PKGS+0))
 if [ "$PKGS" -gt 0 ]; then
-  if allowed system "$PKGMODE"; then echo "AU_PEND|system|go"; else echo "AU_PEND|system|$PKGMODE"; PKGS_HELD=$PKGS; fi
+  _sig=${PKGSIG:-$PKGS}
+  if allowed system "$PKGMODE"; then echo "AU_PEND|system|go|$_sig"; else echo "AU_PEND|system|$PKGMODE|$_sig"; PKGS_HELD=$PKGS; fi
 fi
 
 # ---------------------------------------------------------------- Docker Compose
-# 0 = the registry has another image for this tag than the running one (nothing is downloaded)
+# prints one AU_APP line per container; 0 = the registry has another image for a tag (nothing is downloaded)
 stack_has_update(){
+  SIG=""; _upd=1
   for _c in $(docker ps -a -q --filter "label=com.docker.compose.project=$1"); do
+    _nm=$(docker inspect --format '{{.Name}}' "$_c"); _nm=${_nm#/}
     _ref=$(docker inspect --format '{{.Config.Image}}' "$_c"); _img=$(docker inspect --format '{{.Image}}' "$_c")
-    case "$_ref" in *@sha256:*) continue ;; esac
+    _state=current
     _have=$(docker image inspect --format '{{join .RepoDigests " "}}' "$_img" 2>/dev/null)
-    [ -n "$_have" ] || continue
-    _new=$(docker buildx imagetools inspect "$_ref" --format '{{.Manifest.Digest}}' 2>>"$LOG")
-    [ -n "$_new" ] || { CHECKFAIL=1; continue; }
-    case "$_have" in *"$_new"*) ;; *) return 0 ;; esac
+    case "$_ref" in
+      *@sha256:*) _state=pinned ;;
+      *) if [ -z "$_have" ]; then _state=local
+         else
+           _new=$(docker buildx imagetools inspect "$_ref" --format '{{.Manifest.Digest}}' 2>>"$LOG")
+           if [ -z "$_new" ]; then _state=unknown; CHECKFAIL=1
+           else case "$_have" in *"$_new"*) ;; *) _state=update; _upd=0; SIG="$SIG$(echo "${_new#sha256:}" | cut -c1-12)" ;; esac
+           fi
+         fi ;;
+    esac
+    echo "AU_APP|$1|$_nm|${_ref%@sha256:*}|$_state"
   done
-  return 1
+  return $_upd
 }
 dc(){ if docker compose version >/dev/null 2>&1; then docker compose "$@"; else docker-compose "$@"; fi; }
 if [ "$DOCKER" = 1 ]; then
@@ -424,7 +436,7 @@ if [ "$DOCKER" = 1 ]; then
         else svc "Docker: $proj" - - CURRENT -; fi
         continue
       fi
-      if allowed "$proj" -; then echo "AU_PEND|$proj|go"; else echo "AU_PEND|$proj|$(mode_of "$proj")"; fi
+      if allowed "$proj" -; then echo "AU_PEND|$proj|go|$SIG"; else echo "AU_PEND|$proj|$(mode_of "$proj")|$SIG"; fi
       if [ "$MODE" != live ] || ! allowed "$proj" -; then svc "Docker: $proj" - - INFO "$(m 'update available' 'Update verfuegbar')"; continue; fi
       ( cd "$wd" 2>/dev/null || cd /; dc "$@" ps -q ) </dev/null 2>/dev/null | sort > "$W/ids.before"
       ( cd "$wd" 2>/dev/null || cd /; dc "$@" pull -q --ignore-pull-failures ) </dev/null >>"$LOG" 2>&1
@@ -438,6 +450,8 @@ if [ "$DOCKER" = 1 ]; then
       else svc "Docker: $proj" - - CURRENT -; fi
     done < "$W/projects"
   fi
+  docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Image}}' 2>/dev/null \
+    | while IFS='|' read -r _p _n _i; do [ -n "$_p" ] || echo "AU_APP||$_n|$_i|nocompose"; done
   solo=$(docker ps -a --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | grep -c '^$')
   [ "$solo" -gt 0 ] && svc "Docker" - - INFO "$(m "$solo container(s) without compose - not updated" "$solo Container ohne Compose - werden nicht aktualisiert")"
 fi
@@ -645,10 +659,12 @@ sys.stdout.write(d.get("out-data", "") + d.get("err-data", ""))
 # read the runner result -> P_* variables
 parse_out(){
   local l
-  P_PM=""; P_PKGS=0; P_REF=0; P_UPG=0; P_REBOOT=no; P_HEALTH=""; P_HNOTE=""; P_SVC=""; P_DONE=0; P_GO=""; P_WAIT=""
+  P_PM=""; P_PKGS=0; P_REF=0; P_UPG=0; P_REBOOT=no; P_HEALTH=""; P_HNOTE=""; P_SVC=""; P_DONE=0; P_GO=""; P_WAIT=""; P_APPS=""; P_PEND=""
   while IFS= read -r l || [ -n "$l" ]; do    # last line may lack a newline (qm guest exec)
     case "$l" in
-      AU_PEND\|*)   local pn pm; IFS='|' read -r _ pn pm <<< "$l"
+      AU_APP\|*)    P_APPS+="${l#AU_APP|}"$'\n' ;;
+      AU_PEND\|*)   local pn pm ps; IFS='|' read -r _ pn pm ps <<< "$l"
+                    P_PEND+="$pn|$pm|$ps"$'\n'
                     case "$pm" in go) P_GO+="$pn " ;; ask) P_WAIT+="$pn (ask) " ;; *) P_WAIT+="$pn " ;; esac ;;
       AU_PKG\|*)    IFS='|' read -r _ P_PM P_PKGS P_REF P_UPG <<< "$l" ;;
       AU_SVC\|*)    P_SVC+="${l#AU_SVC|}"$'\n' ;;
@@ -741,11 +757,95 @@ cmd_approve(){ # <guest id> <app>
   echo '{"ok": true}'
 }
 push(){ # title message - token and key go through stdin, not the process list
-  [ -n "$PUSHOVER_TOKEN" ] && [ -n "$PUSHOVER_USER" ] || return 0
+  [ -n "$PUSHOVER_TOKEN" ] && [ -n "$PUSHOVER_USER" ] || return 1
   printf 'form-string = "token=%s"\nform-string = "user=%s"\n' "$PUSHOVER_TOKEN" "$PUSHOVER_USER" |
     curl -fsS --max-time 20 -K - --form-string "title=$1" --form-string "message=${2:0:1000}" \
-      https://api.pushover.net/1/messages.json >/dev/null 2>&1 || log "WARNING: Pushover failed"
+      https://api.pushover.net/1/messages.json >/dev/null 2>&1 || { log "WARNING: Pushover failed"; return 1; }
   return 0
+}
+
+# ---------------------------------------------------------------- messages and app list
+# fixed version tags never get a new image: compare them with the newest GitHub release
+repo_of(){ # image without tag
+  local kv
+  for kv in $APP_REPOS \
+    ghcr.io/immich-app/immich-server=immich-app/immich rommapp/romm=rommapp/romm \
+    triliumnext/trilium=TriliumNext/Trilium opencloudeu/opencloud=opencloud-eu/opencloud \
+    ghcr.io/tandoorrecipes/recipes=TandoorRecipes/recipes tomsquest/docker-radicale=tomsquest/docker-radicale \
+    cloudflare/cloudflared=cloudflare/cloudflared; do
+    [ "${kv%%=*}" = "$1" ] && { echo "${kv#*=}"; return 0; }
+  done
+  return 1
+}
+latest_release(){ # owner/repo -> tag name, empty on any error
+  curl -fsSL --max-time 15 "https://api.github.com/repos/$1/releases/latest" 2>/dev/null |
+    python3 -c 'import json,re,sys
+try: t=str(json.load(sys.stdin).get("tag_name",""))
+except Exception: t=""
+print(t if re.fullmatch(r"[A-Za-z0-9._-]{1,40}",t) else "")' 2>/dev/null
+}
+save_apps(){ # guest id - writes $STATE/apps/<id>.list and sets P_RELEASES (new releases)
+  local id=$1 proj cont image state tag repo latest
+  P_RELEASES=""; mkdir -p "$STATE/apps"
+  { while IFS='|' read -r proj cont image state; do
+      [ -n "$cont" ] || continue
+      latest=""; tag=""; [[ "${image##*/}" == *:* ]] && tag=${image##*:}
+      if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] && repo=$(repo_of "${image%:*}"); then
+        latest=$(latest_release "$repo")
+        if [ -z "$latest" ]; then log "WARNING: release check failed for $repo"
+        elif ver_gt "${latest#v}" "${tag#v}"; then state=release; P_RELEASES+="$proj|$latest"$'\n'
+        fi
+      fi
+      echo "$proj|$cont|$image|$state|$latest"
+    done <<< "$P_APPS"
+    [ "$P_PKGS" -gt 0 ] && echo "system|system|$P_PKGS packages|update|"
+    [ "$P_REBOOT" = yes ] && echo "system|reboot|reboot needed|reboot|"
+  } > "$STATE/apps/$id.list.tmp" && mv "$STATE/apps/$id.list.tmp" "$STATE/apps/$id.list"
+}
+notify_new(){ # guest id, guest name - one message with only what was not reported before
+  local id=$1 name=$2 seen="$STATE/notified" key msg="" keys="" pn pm ps
+  while IFS='|' read -r pn pm ps; do
+    { [ -n "$pn" ] && [ "$pm" != go ]; } || continue
+    key="$id $pn $ps"; grep -qxF "$key" "$seen" 2>/dev/null && continue
+    msg+="${msg:+, }$pn"; [ "$pm" = ask ] && msg+=" (wacht op jou)"; keys+="$key"$'\n'
+  done <<< "$P_PEND"
+  while IFS='|' read -r pn ps; do
+    [ -n "$pn" ] || continue
+    key="$id $pn release:$ps"; grep -qxF "$key" "$seen" 2>/dev/null && continue
+    msg+="${msg:+, }$pn $ps (vaste versie, alleen melding)"; keys+="$key"$'\n'
+  done <<< "$P_RELEASES"
+  [ -n "$msg" ] || return 0
+  if push "Updates: $name" "Nieuw: $msg"; then printf '%s' "$keys" >> "$seen"; fi
+}
+cmd_apps(){ # JSON for the phone app
+  need_root; load_config
+  local f id
+  { echo "D|$APP_DEFAULT|$PKG_MODE"
+    for id in $APP_MODES; do echo "O|${id%%=*}|${id#*=}"; done
+    [ -f "$APPROVALS" ] && sed 's/^\([0-9]*\) /P|\1|/' "$APPROVALS"
+    for f in "$STATE"/apps/*.list; do
+      [ -f "$f" ] || continue
+      id=${f##*/}; id=${id%.list}
+      echo "T|$id|$(stat -c %Y "$f")"
+      sed "s/^/A|$id|/" "$f"
+    done
+  } | python3 -c '
+import json, sys
+default = pkg = "ask"
+own, ok, guests = {}, set(), {}
+for l in sys.stdin.read().split("\n"):
+    f = l.split("|")
+    if f[0] == "D": default, pkg = f[1], f[2]
+    elif f[0] == "O": own[f[1]] = f[2]
+    elif f[0] == "P": ok.add((f[1], f[2]))
+    elif f[0] == "T": guests[f[1]] = {"id": int(f[1]), "checked": int(f[2]), "apps": []}
+    elif f[0] == "A":
+        _, g, proj, cont, image, state, latest = f
+        mode = own.get(proj, pkg if proj == "system" else default) if proj else "notify"
+        guests[g]["apps"].append({"app": proj, "container": cont, "image": image, "state": state,
+                                  "latest": latest, "mode": mode, "approved": (g, proj) in ok})
+print(json.dumps({"ok": True, "guests": list(guests.values())}))
+'
 }
 
 # ---------------------------------------------------------------- one guest
@@ -776,6 +876,7 @@ process_guest(){ # id type name node status
     log "$lbl @ $node: check"
     exec_runner "$kind" "$id" "$node" dryrun guest > "$out" 2>&1
     parse_out "$out"; rm -f "$out"
+    [ "$P_DONE" = 1 ] && save_apps "$id"
     if [ "$P_DONE" = 1 ]; then add_result "$K" "$id" "$name" "$node" TEST "$P_PKGS" "$P_REBOOT" 0 "$(summary dryrun)"
     else add_result "$K" "$id" "$name" "$node" WARN 0 no 0 "$(L "guest not responding" "Gast nicht ansprechbar")"; fi
     return
@@ -788,7 +889,8 @@ process_guest(){ # id type name node status
     rm -f "$out"; add_result "$K" "$id" "$name" "$node" WARN 0 no 0 "$(L "guest not responding" "Gast nicht ansprechbar")"
     push "Updates: $name" "Kon niet op updates controleren."; return
   fi
-  [ -n "$P_WAIT" ] && push "Updates: $name" "Klaar, niet automatisch: $P_WAIT"
+  save_apps "$id"
+  notify_new "$id" "$name"
   if [ -z "$P_GO" ]; then
     rm -f "$out"
     add_result "$K" "$id" "$name" "$node" OK 0 "$P_REBOOT" 0 "$(if [ -n "$P_WAIT" ]; then echo "waiting: $P_WAIT"; else L "up to date" "aktuell"; fi)"
@@ -807,6 +909,7 @@ process_guest(){ # id type name node status
   exec_runner "$kind" "$id" "$node" live guest > "$out" 2>&1
   cat "$out" >> "$LOGF"
   parse_out "$out"
+  [ "$P_DONE" = 1 ] && save_apps "$id"
   if [ "$P_DONE" != 1 ]; then
     P_HEALTH=fail; P_HNOTE="$(L "update run aborted" "Update-Lauf brach ab")"; P_LOG=$(tail -n 25 "$out")
   fi
@@ -823,6 +926,7 @@ process_guest(){ # id type name node status
     add_result "$K" "$id" "$name" "$node" "$st" "$P_PKGS" "$P_REBOOT" "$(changed_flag)" "$sum${note:+ ($note)}"
   else
     SNAPPED=$snapped
+    local app; for app in $going; do approval_done "$id" "$app"; done   # never retry a failed update on its own
     guest_failed "$tool" "$K" "$id" "$name" "$node" "$P_HNOTE" "$P_LOG" "$P_PKGS" "$P_REBOOT"
     push "Updates: $name - MISLUKT" "$(tail -n 1 "$RESULTS" | cut -d'|' -f9)"
   fi
@@ -1845,6 +1949,7 @@ cfg_valid(){ # key value
   case "$1" in
     APP_DEFAULT|PKG_MODE) [[ "$2" =~ ^(auto|ask|notify)$ ]] ;;
     APP_MODES)      [[ "$2" =~ ^([A-Za-z0-9._-]+=(auto|ask|notify)\ ?)*$ ]] ;;
+    APP_REPOS)      [[ "$2" =~ ^([A-Za-z0-9._/-]+=[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\ ?)*$ ]] ;;
     SNAP_KEEP_DAYS) [[ "$2" =~ ^[0-9]{1,2}$ ]] ;;
     PUSHOVER_TOKEN|PUSHOVER_USER) [[ "$2" =~ ^[A-Za-z0-9]{0,40}$ ]] ;;
     UI_LANG)        [[ "$2" =~ ^(en|de)$ ]] ;;
@@ -1947,7 +2052,7 @@ cmd_remote(){
   [[ "$c" =~ ^[A-Za-z0-9\ ._,:=-]*$ ]] && read -r -a a <<< "$c"
   [ "${a[0]:-}" = pve-autoupdate ] && a=("${a[@]:1}")
   case "${a[0]:-}" in
-    version|inventory|history|events|start|log|test-mail|api-fingerprint|update-check|approve) ok=1 ;;
+    version|inventory|history|events|start|log|test-mail|api-fingerprint|update-check|approve|apps) ok=1 ;;
     config) [ "${a[1]:-}" = set ] && [ "${#a[@]}" = 2 ] && ok=1 ;;
   esac
   [ "$ok" = 1 ] || { json_err "not allowed"; exit 1; }
@@ -3112,6 +3217,7 @@ dispatch(){
     ui-remove)   cmd_ui_remove ;;
     remote)      cmd_remote ;;
     approve)     shift; cmd_approve "$@" ;;
+    apps)        cmd_apps ;;
     help|-h|--help) usage ;;
     *)           usage; exit 1 ;;
   esac
