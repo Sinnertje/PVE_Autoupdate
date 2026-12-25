@@ -765,6 +765,15 @@ push(){ # title message - token and key go through stdin, not the process list
 }
 
 # ---------------------------------------------------------------- messages and app list
+mark_done(){ # guest id, updated app names
+  local f="$STATE/apps/$1.list"
+  [ -f "$f" ] || return 0
+  awk -F'|' -v OFS='|' -v done=" $2 " '
+    index(done, " " $1 " ") && $1=="system" && $2=="system" { next }
+    index(done, " " $1 " ") && $4=="update" { $4="current" }
+    { print }' "$f" > "$f.tmp"
+  mv "$f.tmp" "$f"
+}
 # fixed version tags never get a new image: compare them with the newest GitHub release
 repo_of(){ # image without tag
   local kv
@@ -840,21 +849,25 @@ cmd_apps(){ # JSON for the phone app
   need_root; load_config
   local f id
   { echo "D|$APP_DEFAULT|$PKG_MODE"
+    is_running && echo "R|1"
     for id in $APP_MODES; do echo "O|${id%%=*}|${id#*=}"; done
     [ -f "$APPROVALS" ] && sed 's/^\([0-9]*\) /P|\1|/' "$APPROVALS"
     for f in "$STATE"/apps/*.list; do
       [ -f "$f" ] || continue
       id=${f##*/}; id=${id%.list}
       echo "T|$id|$(stat -c %Y "$f")"
+      [ -f "$STATE/apps/$id.name" ] && echo "M|$id|$(tr -d '|' < "$STATE/apps/$id.name")"
       sed "s/^/A|$id|/" "$f"
     done
   } | python3 -c '
 import json, sys
 default = pkg = "ask"
-own, ok, guests = {}, set(), {}
+own, ok, guests, running = {}, set(), {}, False
 for l in sys.stdin.read().split("\n"):
     f = l.split("|")
     if f[0] == "D": default, pkg = f[1], f[2]
+    elif f[0] == "R": running = True
+    elif f[0] == "M": guests[f[1]]["name"] = f[2]
     elif f[0] == "O": own[f[1]] = f[2]
     elif f[0] == "P": ok.add((f[1], f[2]))
     elif f[0] == "T": guests[f[1]] = {"id": int(f[1]), "checked": int(f[2]), "apps": []}
@@ -863,7 +876,7 @@ for l in sys.stdin.read().split("\n"):
         mode = own.get(proj, pkg if proj == "system" else default) if proj else "notify"
         guests[g]["apps"].append({"app": proj, "container": cont, "image": image, "state": state,
                                   "latest": latest, "mode": mode, "approved": (g, proj) in ok})
-print(json.dumps({"ok": True, "guests": list(guests.values())}))
+print(json.dumps({"ok": True, "running": running, "guests": list(guests.values())}))
 '
 }
 
@@ -909,6 +922,7 @@ process_guest(){ # id type name node status
     push "Updates: $name" "Kon niet op updates controleren."; return
   fi
   save_apps "$id"
+  printf '%s\n' "$name" > "$STATE/apps/$id.name"
   notify_new "$id" "$name"
   if [ -z "$P_GO" ]; then
     rm -f "$out"
@@ -940,6 +954,7 @@ process_guest(){ # id type name node status
     if has_warn; then st=WARN; add_detail "$K $id $name" "$P_LOG"; else st=OK; fi
     [ "$P_REF" != 0 ] && sum="$sum; $(L "package sources unreachable" "Paketquellen nicht erreichbar")"
     local app; for app in $going; do approval_done "$id" "$app"; done
+    mark_done "$id" "$going"
     push "Updates: $name" "✅ Klaar, alles draait: $(pretty "$going")"
     log "$lbl: $st - $sum"
     add_result "$K" "$id" "$name" "$node" "$st" "$P_PKGS" "$P_REBOOT" "$(changed_flag)" "$sum${note:+ ($note)}"
