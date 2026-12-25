@@ -793,7 +793,7 @@ save_apps(){ # guest id - writes $STATE/apps/<id>.list and sets P_RELEASES (new 
       if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] && repo=$(repo_of "${image%:*}"); then
         latest=$(latest_release "$repo")
         if [ -z "$latest" ]; then log "WARNING: release check failed for $repo"
-        elif ver_gt "${latest#v}" "${tag#v}"; then state=release; P_RELEASES+="$proj|$latest"$'\n'
+        elif ver_gt "${latest#v}" "${tag#v}"; then state=release; P_RELEASES+="$proj|$tag|$latest"$'\n'
         fi
       fi
       echo "$proj|$cont|$image|$state|$latest"
@@ -803,20 +803,30 @@ save_apps(){ # guest id - writes $STATE/apps/<id>.list and sets P_RELEASES (new 
   } > "$STATE/apps/$id.list.tmp"   # no && here: the last test above is often false
   mv "$STATE/apps/$id.list.tmp" "$STATE/apps/$id.list"
 }
+pretty(){ # list of app names -> readable, "system" is the package updates
+  local n out=""
+  for n in $1; do [ "$n" = system ] && n="Ubuntu"; out+="${out:+, }$n"; done
+  printf '%s' "$out"
+}
 notify_new(){ # guest id, guest name - one message with only what was not reported before
-  local id=$1 name=$2 seen="$STATE/notified" key msg="" keys="" pn pm ps
+  local id=$1 name=$2 seen="$STATE/notified" key label wait="" info="" held="" keys="" msg="" pn pm ps old
   while IFS='|' read -r pn pm ps; do
     { [ -n "$pn" ] && [ "$pm" != go ]; } || continue
     key="$id $pn $ps"; grep -qxF "$key" "$seen" 2>/dev/null && continue
-    msg+="${msg:+, }$pn"; [ "$pm" = ask ] && msg+=" (wacht op jou)"; keys+="$key"$'\n'
+    label=$pn; [ "$pn" = system ] && label="Ubuntu ($P_PKGS pakketten)"
+    if [ "$pm" = ask ]; then wait+=$'\n'"• $label"; else held+=$'\n'"• $label"; fi
+    keys+="$key"$'\n'
   done <<< "$P_PEND"
-  while IFS='|' read -r pn ps; do
+  while IFS='|' read -r pn old ps; do
     [ -n "$pn" ] || continue
     key="$id $pn release:$ps"; grep -qxF "$key" "$seen" 2>/dev/null && continue
-    msg+="${msg:+, }$pn $ps (vaste versie, alleen melding)"; keys+="$key"$'\n'
+    info+=$'\n'"• $pn ${old#v} → ${ps#v}"; keys+="$key"$'\n'
   done <<< "$P_RELEASES"
-  [ -n "$msg" ] || return 0
-  if push "Updates: $name" "Nieuw: $msg"; then printf '%s' "$keys" >> "$seen"; fi
+  [ -n "$keys" ] || return 0
+  [ -n "$wait" ] && msg+="Wacht op jouw akkoord:$wait"
+  [ -n "$held" ] && msg+="${msg:+$'\n\n'}Alleen ter info:$held"
+  [ -n "$info" ] && msg+="${msg:+$'\n\n'}Nieuwe versie (vastgezet, zelf bijwerken):$info"
+  if push "Nieuwe updates - $name" "$msg"; then printf '%s' "$keys" >> "$seen"; fi
 }
 cmd_apps(){ # JSON for the phone app
   need_root; load_config
@@ -898,7 +908,7 @@ process_guest(){ # id type name node status
     return
   fi
   local going=$P_GO
-  push "Updates: $name" "Ik maak een snapshot en werk bij: $going"
+  push "Updates: $name" "Ik maak een snapshot en werk bij: $(pretty "$going")"
 
   if ! guest_snapshot "$tool" "$K" "$id" "$name" "$node"; then
     rm -f "$out"; push "Updates: $name" "Snapshot mislukt, niets bijgewerkt."; return
@@ -922,7 +932,7 @@ process_guest(){ # id type name node status
     if has_warn; then st=WARN; add_detail "$K $id $name" "$P_LOG"; else st=OK; fi
     [ "$P_REF" != 0 ] && sum="$sum; $(L "package sources unreachable" "Paketquellen nicht erreichbar")"
     local app; for app in $going; do approval_done "$id" "$app"; done
-    push "Updates: $name" "Klaar, alles draait: $going"
+    push "Updates: $name" "Klaar, alles draait: $(pretty "$going")"
     log "$lbl: $st - $sum"
     add_result "$K" "$id" "$name" "$node" "$st" "$P_PKGS" "$P_REBOOT" "$(changed_flag)" "$sum${note:+ ($note)}"
   else
