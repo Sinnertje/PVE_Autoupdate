@@ -800,7 +800,8 @@ save_apps(){ # guest id - writes $STATE/apps/<id>.list and sets P_RELEASES (new 
     done <<< "$P_APPS"
     [ "$P_PKGS" -gt 0 ] && echo "system|system|$P_PKGS packages|update|"
     [ "$P_REBOOT" = yes ] && echo "system|reboot|reboot needed|reboot|"
-  } > "$STATE/apps/$id.list.tmp" && mv "$STATE/apps/$id.list.tmp" "$STATE/apps/$id.list"
+  } > "$STATE/apps/$id.list.tmp"   # no && here: the last test above is often false
+  mv "$STATE/apps/$id.list.tmp" "$STATE/apps/$id.list"
 }
 notify_new(){ # guest id, guest name - one message with only what was not reported before
   local id=$1 name=$2 seen="$STATE/notified" key msg="" keys="" pn pm ps
