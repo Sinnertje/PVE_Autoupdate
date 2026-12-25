@@ -803,6 +803,14 @@ save_apps(){ # guest id - writes $STATE/apps/<id>.list and sets P_RELEASES (new 
   } > "$STATE/apps/$id.list.tmp"   # no && here: the last test above is often false
   mv "$STATE/apps/$id.list.tmp" "$STATE/apps/$id.list"
 }
+icon(){ # app name -> emoji for the message
+  case "$1" in
+    system) echo 🐧 ;; aiostreams) echo 🎬 ;; subsense) echo 💬 ;; dns) echo 🛡️ ;; pocket-id) echo 🔑 ;;
+    radio) echo 📻 ;; tandoor) echo 🍲 ;; trilium) echo 📝 ;; opencloud) echo ☁️ ;; radicale) echo 📅 ;;
+    tunnel) echo 🚇 ;; vpn) echo 🔒 ;; ddns) echo 🌐 ;; immich) echo 📷 ;; romm) echo 🎮 ;;
+    notetrace) echo 🛒 ;; beszel-agent) echo 📊 ;; *) echo 📦 ;;
+  esac
+}
 pretty(){ # list of app names -> readable, "system" is the package updates
   local n out=""
   for n in $1; do [ "$n" = system ] && n="Ubuntu"; out+="${out:+, }$n"; done
@@ -814,19 +822,19 @@ notify_new(){ # guest id, guest name - one message with only what was not report
     { [ -n "$pn" ] && [ "$pm" != go ]; } || continue
     key="$id $pn $ps"; grep -qxF "$key" "$seen" 2>/dev/null && continue
     label=$pn; [ "$pn" = system ] && label="Ubuntu ($P_PKGS pakketten)"
-    if [ "$pm" = ask ]; then wait+=$'\n'"• $label"; else held+=$'\n'"• $label"; fi
+    if [ "$pm" = ask ]; then wait+=$'\n'"$(icon "$pn") $label"; else held+=$'\n'"$(icon "$pn") $label"; fi
     keys+="$key"$'\n'
   done <<< "$P_PEND"
   while IFS='|' read -r pn old ps; do
     [ -n "$pn" ] || continue
     key="$id $pn release:$ps"; grep -qxF "$key" "$seen" 2>/dev/null && continue
-    info+=$'\n'"• $pn ${old#v} → ${ps#v}"; keys+="$key"$'\n'
+    info+=$'\n'"$(icon "$pn") $pn ${old#v} → ${ps#v}"; keys+="$key"$'\n'
   done <<< "$P_RELEASES"
   [ -n "$keys" ] || return 0
-  [ -n "$wait" ] && msg+="Wacht op jouw akkoord:$wait"
-  [ -n "$held" ] && msg+="${msg:+$'\n\n'}Alleen ter info:$held"
-  [ -n "$info" ] && msg+="${msg:+$'\n\n'}Nieuwe versie (vastgezet, zelf bijwerken):$info"
-  if push "Nieuwe updates - $name" "$msg"; then printf '%s' "$keys" >> "$seen"; fi
+  [ -n "$wait" ] && msg+="⏳ Wacht op jouw akkoord:$wait"
+  [ -n "$held" ] && msg+="${msg:+$'\n\n'}ℹ️ Alleen ter info:$held"
+  [ -n "$info" ] && msg+="${msg:+$'\n\n'}📌 Nieuwe versie (vastgezet, zelf bijwerken):$info"
+  if push "🔔 Nieuwe updates - $name" "$msg"; then printf '%s' "$keys" >> "$seen"; fi
 }
 cmd_apps(){ # JSON for the phone app
   need_root; load_config
@@ -908,10 +916,10 @@ process_guest(){ # id type name node status
     return
   fi
   local going=$P_GO
-  push "Updates: $name" "Ik maak een snapshot en werk bij: $(pretty "$going")"
+  push "Updates: $name" "📸 Ik maak een snapshot en werk bij: $(pretty "$going")"
 
   if ! guest_snapshot "$tool" "$K" "$id" "$name" "$node"; then
-    rm -f "$out"; push "Updates: $name" "Snapshot mislukt, niets bijgewerkt."; return
+    rm -f "$out"; push "Updates: $name" "⚠️ Snapshot mislukt, niets bijgewerkt."; return
   fi
   snapped=$SNAPPED; note=$SNOTE
 
@@ -932,14 +940,14 @@ process_guest(){ # id type name node status
     if has_warn; then st=WARN; add_detail "$K $id $name" "$P_LOG"; else st=OK; fi
     [ "$P_REF" != 0 ] && sum="$sum; $(L "package sources unreachable" "Paketquellen nicht erreichbar")"
     local app; for app in $going; do approval_done "$id" "$app"; done
-    push "Updates: $name" "Klaar, alles draait: $(pretty "$going")"
+    push "Updates: $name" "✅ Klaar, alles draait: $(pretty "$going")"
     log "$lbl: $st - $sum"
     add_result "$K" "$id" "$name" "$node" "$st" "$P_PKGS" "$P_REBOOT" "$(changed_flag)" "$sum${note:+ ($note)}"
   else
     SNAPPED=$snapped
     local app; for app in $going; do approval_done "$id" "$app"; done   # never retry a failed update on its own
     guest_failed "$tool" "$K" "$id" "$name" "$node" "$P_HNOTE" "$P_LOG" "$P_PKGS" "$P_REBOOT"
-    push "Updates: $name - MISLUKT" "$(tail -n 1 "$RESULTS" | cut -d'|' -f9)"
+    push "❌ Updates: $name - MISLUKT" "$(tail -n 1 "$RESULTS" | cut -d'|' -f9)"
   fi
 }
 
