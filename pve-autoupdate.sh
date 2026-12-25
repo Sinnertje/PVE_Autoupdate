@@ -23,7 +23,7 @@ set -uo pipefail
 
 VERSION="2.2.2"
 AUTHOR="Kai Frohwerk"
-REPO="frohkai/PVE_Autoupdate"
+REPO="Sinnertje/PVE_Autoupdate"
 WEBSITE="https://kaimazon.de"
 DONATE_URL="https://liberapay.com/Viollent_Tech/donate"
 LOGO_URL="__LOGO_URL__"     # hosted PNG for the mail header (mail clients block SVG/inline images)
@@ -39,16 +39,16 @@ STATE=/var/lib/pve-autoupdate
 LOGF=/var/log/pve-autoupdate.log
 LOCKF=/run/pve-autoupdate.lock
 UNIT=pve-autoupdate
-SNAP=autoupdate
+SNAP=autoupdate            # prefix; every run adds date and time
 
 # ---------------------------------------------------------------- defaults
 UI_LANG="${PVE_AUTOUPDATE_LANG:-en}"   # en | de
 GUESTS=all                 # all | list of IDs ("101 105") | empty = no guests
 EXCLUDE=""                 # with GUESTS=all: excluded IDs
-INCLUDE_VMS=0              # with GUESTS=all: VMs too (guest agent required)
-UPDATE_HOSTS=1             # update the Proxmox nodes themselves
+INCLUDE_VMS=1              # with GUESTS=all: VMs too (guest agent required)
+UPDATE_HOSTS=0             # update the Proxmox nodes themselves
 UPDATE_SERVICES=1          # Docker stacks + detected apps
-SNAPSHOT=optional          # required | optional | off
+SNAPSHOT=required          # required | optional | off
 REBOOT_GUESTS=1            # reboot guests when an update needs it
 REBOOT_HOSTS=0             # reboot nodes (one after another in a cluster)
 SCHEDULE="Mon *-*-* 03:00:00"
@@ -65,6 +65,12 @@ SMTP_USER=""
 SMTP_PASS=""
 TITLE=""
 SETTLE=20                  # seconds to wait before the health check
+APP_DEFAULT=notify         # auto | ask | notify - compose stacks and apps without an own setting
+APP_MODES=""               # own setting per app: "uptime-kuma=auto beszel=ask immich=notify"
+PKG_MODE=auto              # auto | ask | notify - system packages inside the guest
+SNAP_KEEP_DAYS=2           # keep the snapshot of a successful update this many days
+PUSHOVER_TOKEN=""
+PUSHOVER_USER=""
 UPDATE_WINDOWS=1           # Windows VMs: Windows Update via guest agent (needs a reboot to finish)
 WIN_UPDATE_TIMEOUT=180     # minutes one Windows Update round may take
 WIN_REBOOT_TIMEOUT=60      # minutes a Windows VM may take to come back after the reboot
@@ -74,7 +80,7 @@ WIN_IGNORE_SERVICES="sppsvc,gupdate,gupdatem,edgeupdate,edgeupdatem,MapsBroker,R
 CONF_VARS="UI_LANG GUESTS EXCLUDE INCLUDE_VMS UPDATE_HOSTS UPDATE_SERVICES SNAPSHOT REBOOT_GUESTS
 REBOOT_HOSTS SCHEDULE UPDATE_WINDOW NOTIFY MAIL_TO MAIL_FROM MAIL_THEME MAIL_TRANSPORT SMTP_HOST SMTP_PORT
 SMTP_SECURITY SMTP_USER SMTP_PASS TITLE SETTLE UPDATE_WINDOWS WIN_UPDATE_TIMEOUT WIN_REBOOT_TIMEOUT
-WIN_IGNORE_SERVICES"
+WIN_IGNORE_SERVICES APP_DEFAULT APP_MODES PKG_MODE SNAP_KEEP_DAYS PUSHOVER_TOKEN PUSHOVER_USER"
 
 # ---------------------------------------------------------------- language
 # L "english" "deutsch" - prints the text in the chosen language
@@ -312,6 +318,11 @@ MODE="${1:-dryrun}"; SERVICES="${2:-1}"; ROLE="${3:-guest}"; SETTLE="${4:-20}"; 
 PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; export PATH
 DEBIAN_FRONTEND=noninteractive; export DEBIAN_FRONTEND
 m(){ if [ "$LNG" = de ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+DEFMODE="${6:-notify}"; PKGMODE="${7:-auto}"; MODES="$(echo "${8:-}" | base64 -d 2>/dev/null)"; APPROVED="$(echo "${9:-}" | base64 -d 2>/dev/null)"
+# mode_of NAME -> auto|ask|notify ; allowed NAME -> may it be updated now?
+mode_of(){ for _kv in $MODES; do [ "${_kv%%=*}" = "$1" ] && { echo "${_kv#*=}"; return; }; done; echo "$DEFMODE"; }
+allowed(){ _am=$(mode_of "$1"); [ "$2" != - ] && _am=$2
+  case "$_am" in auto) return 0 ;; ask) case " $APPROVED " in *" $1 "*) return 0 ;; esac ;; esac; return 1; }
 W="/tmp/.pve-autoupdate.$$"; rm -rf "$W"; mkdir -p "$W" || { echo "AU_HEALTH|fail|$(m 'no /tmp' 'kein /tmp')"; echo AU_DONE; exit 0; }
 LOG="$W/log"; : > "$LOG"
 HEALTH=ok; HNOTE=""
@@ -347,7 +358,7 @@ case "$PM" in
   apt-get)
     apt-get -o DPkg::Lock::Timeout=600 update -qq >>"$LOG" 2>&1 || REF=$?
     PKGS=$(apt-get -s -o Dpkg::Options::=--force-confold dist-upgrade 2>>"$LOG" | grep -c '^Inst ')
-    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ]; then
+    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ] && allowed system "$PKGMODE"; then
       apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold dist-upgrade >>"$LOG" 2>&1 || UPG=$?
       if [ "$UPG" = 0 ]; then apt-get -y --purge autoremove >>"$LOG" 2>&1; apt-get clean >/dev/null 2>&1; fi
@@ -355,15 +366,15 @@ case "$PM" in
   apk)
     apk update -q >>"$LOG" 2>&1 || REF=$?
     PKGS=$(apk version -l '<' 2>/dev/null | grep -c '<')
-    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ]; then apk upgrade --no-progress >>"$LOG" 2>&1 || UPG=$?; fi ;;
+    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ] && allowed system "$PKGMODE"; then apk upgrade --no-progress >>"$LOG" 2>&1 || UPG=$?; fi ;;
   dnf|yum)
     "$PM" -q -y makecache >>"$LOG" 2>&1 || REF=$?
     PKGS=$("$PM" -q check-update 2>/dev/null | grep -cE '^[^[:space:]]+\.[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+')
-    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ]; then "$PM" -y upgrade >>"$LOG" 2>&1 || UPG=$?; fi ;;
+    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ] && allowed system "$PKGMODE"; then "$PM" -y upgrade >>"$LOG" 2>&1 || UPG=$?; fi ;;
   zypper)
     zypper -n -q refresh >>"$LOG" 2>&1 || REF=$?
     PKGS=$(zypper -n -q list-updates 2>/dev/null | grep -c '^v ')
-    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ]; then
+    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ] && allowed system "$PKGMODE"; then
       zypper -n update -y --auto-agree-with-licenses >>"$LOG" 2>&1 || UPG=$?
       [ "$UPG" = 102 ] && PMREBOOT=yes
       case "$UPG" in 100|101|102|103|106) UPG=0 ;; esac
@@ -371,12 +382,30 @@ case "$PM" in
   pacman)
     pacman -Sy --noconfirm >>"$LOG" 2>&1 || REF=$?
     PKGS=$(pacman -Qu 2>/dev/null | wc -l)
-    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ]; then pacman -Su --noconfirm >>"$LOG" 2>&1 || UPG=$?; fi ;;
+    if [ "$MODE" = live ] && [ "$PKGS" -gt 0 ] && allowed system "$PKGMODE"; then pacman -Su --noconfirm >>"$LOG" 2>&1 || UPG=$?; fi ;;
 esac
 PKGS=$((PKGS+0))
 [ "$UPG" = 0 ] || fail_health "$(m "package upgrade failed ($PM, rc=$UPG)" "Paket-Upgrade fehlgeschlagen ($PM, rc=$UPG)")"
 
+PKGS=$((PKGS+0))
+if [ "$PKGS" -gt 0 ]; then
+  if allowed system "$PKGMODE"; then echo "AU_PEND|system|go"; else echo "AU_PEND|system|$PKGMODE"; PKGS_HELD=$PKGS; fi
+fi
+
 # ---------------------------------------------------------------- Docker Compose
+# 0 = the registry has another image for this tag than the running one (nothing is downloaded)
+stack_has_update(){
+  for _c in $(docker ps -a -q --filter "label=com.docker.compose.project=$1"); do
+    _ref=$(docker inspect --format '{{.Config.Image}}' "$_c"); _img=$(docker inspect --format '{{.Image}}' "$_c")
+    case "$_ref" in *@sha256:*) continue ;; esac
+    _have=$(docker image inspect --format '{{join .RepoDigests " "}}' "$_img" 2>/dev/null)
+    [ -n "$_have" ] || continue
+    _new=$(docker buildx imagetools inspect "$_ref" --format '{{.Manifest.Digest}}' 2>>"$LOG")
+    [ -n "$_new" ] || { CHECKFAIL=1; continue; }
+    case "$_have" in *"$_new"*) ;; *) return 0 ;; esac
+  done
+  return 1
+}
 dc(){ if docker compose version >/dev/null 2>&1; then docker compose "$@"; else docker-compose "$@"; fi; }
 if [ "$DOCKER" = 1 ]; then
   if docker compose version >/dev/null 2>&1 || have docker-compose; then
@@ -389,7 +418,14 @@ if [ "$DOCKER" = 1 ]; then
       for f in $files; do [ -f "$f" ] && { set -- "$@" -f "$f"; found=1; }; done
       IFS=$_ifs
       if [ "$found" = 0 ]; then svc "Docker: $proj" - - WARN "$(m 'compose file not found' 'Compose-Datei nicht gefunden')"; continue; fi
-      if [ "$MODE" != live ]; then svc "Docker: $proj" - - INFO "$(m 'compose stack detected' 'Compose-Stack erkannt')"; continue; fi
+      CHECKFAIL=0
+      if ! stack_has_update "$proj"; then
+        if [ "$CHECKFAIL" = 1 ]; then svc "Docker: $proj" - - WARN "$(m 'could not check for updates' 'Update-Pruefung nicht moeglich')"
+        else svc "Docker: $proj" - - CURRENT -; fi
+        continue
+      fi
+      if allowed "$proj" -; then echo "AU_PEND|$proj|go"; else echo "AU_PEND|$proj|$(mode_of "$proj")"; fi
+      if [ "$MODE" != live ] || ! allowed "$proj" -; then svc "Docker: $proj" - - INFO "$(m 'update available' 'Update verfuegbar')"; continue; fi
       ( cd "$wd" 2>/dev/null || cd /; dc "$@" ps -q ) </dev/null 2>/dev/null | sort > "$W/ids.before"
       ( cd "$wd" 2>/dev/null || cd /; dc "$@" pull -q --ignore-pull-failures ) </dev/null >>"$LOG" 2>&1
       if ! ( cd "$wd" 2>/dev/null || cd /; dc "$@" up -d ) </dev/null >>"$LOG" 2>&1; then
@@ -401,7 +437,6 @@ if [ "$DOCKER" = 1 ]; then
       if [ "$n" -gt 0 ]; then svc "Docker: $proj" - - NEW "$(m "$n container(s) recreated" "$n Container neu erstellt")"
       else svc "Docker: $proj" - - CURRENT -; fi
     done < "$W/projects"
-    [ "$MODE" = live ] && docker image prune -f >/dev/null 2>&1
   fi
   solo=$(docker ps -a --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | grep -c '^$')
   [ "$solo" -gt 0 ] && svc "Docker" - - INFO "$(m "$solo container(s) without compose - not updated" "$solo Container ohne Compose - werden nicht aktualisiert")"
@@ -411,7 +446,7 @@ fi
 run_recipe(){ # display_name key
   rn=$1; rk=$2
   rb=$(${rk}_ver 2>/dev/null </dev/null | tail -n 1); rb=${rb:--}
-  if [ "$MODE" != live ]; then svc "$rn" "$rb" - INFO "$(m detected erkannt)"; return 0; fi
+  if [ "$MODE" != live ] || ! allowed "$rk" -; then svc "$rn" "$rb" - INFO "$(m detected erkannt)"; return 0; fi
   ro=$(${rk}_upd 2>&1 </dev/null); rrc=$?
   printf '%s\n' "$ro" | tail -n 5 | sed "s|^|[$rn] |" >> "$LOG"
   ra=$(${rk}_ver 2>/dev/null </dev/null | tail -n 1); ra=${ra:--}
@@ -549,6 +584,7 @@ if [ "$ROLE" = host ]; then
   [ -n "$_new" ] && [ "$_run" != "$_new" ] && REBOOT=yes
 fi
 
+[ "$MODE" = live ] && [ -n "${PKGS_HELD:-}" ] && PKGS=0
 echo "AU_PKG|$PM|$PKGS|$REF|$UPG"
 echo "AU_REBOOT|$REBOOT"
 echo "AU_HEALTH|$HEALTH|$HNOTE"
@@ -588,7 +624,9 @@ exec_runner(){ # kind(node|lxc|qemu) id node mode role
   local kind=$1 id=$2 node=$3 mode=$4 role=$5 tgt b64 inner tmp=/tmp/.pve-autoupdate-runner.sh
   if [ "$kind" = node ]; then tgt=$node; else tgt=$id; fi
   b64=$(build_runner "$tgt" | base64 -w0)
-  inner="echo $b64 | base64 -d > $tmp && sh $tmp $mode $UPDATE_SERVICES $role $SETTLE $UI_LANG; rc=\$?; rm -f $tmp; exit \$rc"
+  local modes appr
+  modes=$(printf '%s' "$APP_MODES" | base64 -w0); appr=$(approved_for "$tgt" | base64 -w0)
+  inner="echo $b64 | base64 -d > $tmp && sh $tmp $mode $UPDATE_SERVICES $role $SETTLE $UI_LANG $APP_DEFAULT $PKG_MODE ${modes:--} ${appr:--}; rc=\$?; rm -f $tmp; exit \$rc"
   case "$kind" in
     node) node_run "$node" "timeout 7200 bash -c '$inner'" 2>&1 ;;
     lxc)  node_run "$node" "timeout 7200 pct exec $id -- sh -c '$inner'" 2>&1 ;;
@@ -607,9 +645,11 @@ sys.stdout.write(d.get("out-data", "") + d.get("err-data", ""))
 # read the runner result -> P_* variables
 parse_out(){
   local l
-  P_PM=""; P_PKGS=0; P_REF=0; P_UPG=0; P_REBOOT=no; P_HEALTH=""; P_HNOTE=""; P_SVC=""; P_DONE=0
+  P_PM=""; P_PKGS=0; P_REF=0; P_UPG=0; P_REBOOT=no; P_HEALTH=""; P_HNOTE=""; P_SVC=""; P_DONE=0; P_GO=""; P_WAIT=""
   while IFS= read -r l || [ -n "$l" ]; do    # last line may lack a newline (qm guest exec)
     case "$l" in
+      AU_PEND\|*)   local pn pm; IFS='|' read -r _ pn pm <<< "$l"
+                    case "$pm" in go) P_GO+="$pn " ;; ask) P_WAIT+="$pn (ask) " ;; *) P_WAIT+="$pn " ;; esac ;;
       AU_PKG\|*)    IFS='|' read -r _ P_PM P_PKGS P_REF P_UPG <<< "$l" ;;
       AU_SVC\|*)    P_SVC+="${l#AU_SVC|}"$'\n' ;;
       AU_REBOOT\|*) P_REBOOT="${l#AU_REBOOT|}" ;;
@@ -665,16 +705,46 @@ add_detail(){ { echo "--- $1"; printf '%s\n' "$2"; echo; } >> "$DETAILS"; }
 snap_create(){ # tool id node
   local tool=$1 id=$2 node=$3 extra=""
   [ "$tool" = qm ] && extra="--vmstate 0"
-  # only delete a leftover of an earlier run if there really is one
-  if node_run "$node" "$tool listsnapshot $id 2>/dev/null | grep -qw $SNAP"; then
-    node_run "$node" "$tool delsnapshot $id $SNAP --force" >/dev/null 2>&1
-  fi
-  node_run "$node" "$tool snapshot $id $SNAP $extra --description 'pve-autoupdate $(date +%F)'" >/dev/null 2>&1
+  SNAPNAME="$SNAP-$(date +%Y%m%d-%H%M)"
+  snap_prune "$tool" "$id" "$node"
+  node_run "$node" "$tool snapshot $id $SNAPNAME $extra --description 'pve-autoupdate'" >/dev/null 2>&1
 }
-snap_delete(){ node_run "$3" "$1 delsnapshot $2 $SNAP" >/dev/null 2>&1; }
+# remove our own snapshots older than SNAP_KEEP_DAYS (the date is part of the name)
+snap_prune(){ # tool id node
+  local limit s day
+  limit=$(date -d "-$SNAP_KEEP_DAYS days" +%Y%m%d)
+  for s in $(node_run "$3" "$1 listsnapshot $2" 2>/dev/null | grep -oE "$SNAP-[0-9]{8}-[0-9]{4}"); do
+    day=${s#"$SNAP"-}; day=${day%-*}
+    [ "$day" -lt "$limit" ] && node_run "$3" "$1 delsnapshot $2 $s" >/dev/null 2>&1
+  done
+  return 0
+}
+snap_delete(){ [ "$SNAP_KEEP_DAYS" -gt 0 ] || node_run "$3" "$1 delsnapshot $2 $SNAPNAME" >/dev/null 2>&1; }
 snap_rollback(){ # tool id node
-  node_run "$3" "$1 rollback $2 $SNAP" >>"$LOGF" 2>&1 || return 1
+  node_run "$3" "$1 rollback $2 $SNAPNAME" >>"$LOGF" 2>&1 || return 1
   node_run "$3" "$1 start $2" >>"$LOGF" 2>&1
+  return 0
+}
+
+# ---------------------------------------------------------------- approvals and Pushover
+APPROVALS="$STATE/approved"      # lines: <guest id or node> <app>
+approved_for(){ [ -f "$APPROVALS" ] && awk -v t="$1" '$1==t{printf "%s ", $2}' "$APPROVALS"; return 0; }
+approval_done(){ # target app
+  [ -f "$APPROVALS" ] || return 0
+  grep -vxF "$1 $2" "$APPROVALS" > "$APPROVALS.tmp"; mv "$APPROVALS.tmp" "$APPROVALS"
+}
+cmd_approve(){ # <guest id> <app>
+  need_root
+  [[ "${1:-}" =~ ^[0-9]+$ && "${2:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { json_err "usage: approve <guest id> <app>"; return 1; }
+  mkdir -p "$STATE"
+  grep -qxF "$1 $2" "$APPROVALS" 2>/dev/null || echo "$1 $2" >> "$APPROVALS"
+  echo '{"ok": true}'
+}
+push(){ # title message - token and key go through stdin, not the process list
+  [ -n "$PUSHOVER_TOKEN" ] && [ -n "$PUSHOVER_USER" ] || return 0
+  printf 'form-string = "token=%s"\nform-string = "user=%s"\n' "$PUSHOVER_TOKEN" "$PUSHOVER_USER" |
+    curl -fsS --max-time 20 -K - --form-string "title=$1" --form-string "message=${2:0:1000}" \
+      https://api.pushover.net/1/messages.json >/dev/null 2>&1 || log "WARNING: Pushover failed"
   return 0
 }
 
@@ -711,7 +781,25 @@ process_guest(){ # id type name node status
     return
   fi
 
-  guest_snapshot "$tool" "$K" "$id" "$name" "$node" || { rm -f "$out"; return; }
+  msg_info "$lbl @ $node: $(L "checking" "prüfe") ..."
+  exec_runner "$kind" "$id" "$node" dryrun guest > "$out" 2>&1
+  parse_out "$out"
+  if [ "$P_DONE" != 1 ]; then
+    rm -f "$out"; add_result "$K" "$id" "$name" "$node" WARN 0 no 0 "$(L "guest not responding" "Gast nicht ansprechbar")"
+    push "Updates: $name" "Kon niet op updates controleren."; return
+  fi
+  [ -n "$P_WAIT" ] && push "Updates: $name" "Klaar, niet automatisch: $P_WAIT"
+  if [ -z "$P_GO" ]; then
+    rm -f "$out"
+    add_result "$K" "$id" "$name" "$node" OK 0 "$P_REBOOT" 0 "$(if [ -n "$P_WAIT" ]; then echo "waiting: $P_WAIT"; else L "up to date" "aktuell"; fi)"
+    return
+  fi
+  local going=$P_GO
+  push "Updates: $name" "Ik maak een snapshot en werk bij: $going"
+
+  if ! guest_snapshot "$tool" "$K" "$id" "$name" "$node"; then
+    rm -f "$out"; push "Updates: $name" "Snapshot mislukt, niets bijgewerkt."; return
+  fi
   snapped=$SNAPPED; note=$SNOTE
 
   msg_info "$lbl @ $node: $(L "updating" "wird aktualisiert")${note:+ ($note)} ..."
@@ -729,11 +817,14 @@ process_guest(){ # id type name node status
     [ "$snapped" = 1 ] && snap_delete "$tool" "$id" "$node"
     if has_warn; then st=WARN; add_detail "$K $id $name" "$P_LOG"; else st=OK; fi
     [ "$P_REF" != 0 ] && sum="$sum; $(L "package sources unreachable" "Paketquellen nicht erreichbar")"
+    local app; for app in $going; do approval_done "$id" "$app"; done
+    push "Updates: $name" "Klaar, alles draait: $going"
     log "$lbl: $st - $sum"
     add_result "$K" "$id" "$name" "$node" "$st" "$P_PKGS" "$P_REBOOT" "$(changed_flag)" "$sum${note:+ ($note)}"
   else
     SNAPPED=$snapped
     guest_failed "$tool" "$K" "$id" "$name" "$node" "$P_HNOTE" "$P_LOG" "$P_PKGS" "$P_REBOOT"
+    push "Updates: $name - MISLUKT" "$(tail -n 1 "$RESULTS" | cut -d'|' -f9)"
   fi
 }
 
@@ -1613,7 +1704,7 @@ cmd_inventory(){
       sel=0; is_selected "$id" "$type" && sel=1
       echo "G|$id|$type|$name|$node|$status|$tmpl|$sel|$(guest_os "$type" "$node" "$id")"
     done 3< <(list_guests)
-    for v in $CONF_VARS; do [ "$v" = SMTP_PASS ] || printf 'C|%s|%s\n' "$v" "${!v}"; done
+    for v in $CONF_VARS; do [[ "$v" =~ ^(SMTP_PASS|PUSHOVER_TOKEN|PUSHOVER_USER)$ ]] || printf 'C|%s|%s\n' "$v" "${!v}"; done
   } | python3 -c '
 import json, os, sys
 d = {"nodes": [], "guests": [], "config": {}, "last": {}}
@@ -1752,6 +1843,10 @@ cmd_start(){
 
 cfg_valid(){ # key value
   case "$1" in
+    APP_DEFAULT|PKG_MODE) [[ "$2" =~ ^(auto|ask|notify)$ ]] ;;
+    APP_MODES)      [[ "$2" =~ ^([A-Za-z0-9._-]+=(auto|ask|notify)\ ?)*$ ]] ;;
+    SNAP_KEEP_DAYS) [[ "$2" =~ ^[0-9]{1,2}$ ]] ;;
+    PUSHOVER_TOKEN|PUSHOVER_USER) [[ "$2" =~ ^[A-Za-z0-9]{0,40}$ ]] ;;
     UI_LANG)        [[ "$2" =~ ^(en|de)$ ]] ;;
     GUESTS)         [[ "$2" == all || "$2" =~ ^[0-9\ ]*$ ]] ;;
     EXCLUDE)        [[ "$2" =~ ^[0-9\ ]*$ ]] ;;
@@ -1852,7 +1947,7 @@ cmd_remote(){
   [[ "$c" =~ ^[A-Za-z0-9\ ._,:=-]*$ ]] && read -r -a a <<< "$c"
   [ "${a[0]:-}" = pve-autoupdate ] && a=("${a[@]:1}")
   case "${a[0]:-}" in
-    version|inventory|history|events|start|log|test-mail|api-fingerprint|update-check|update-start) ok=1 ;;
+    version|inventory|history|events|start|log|test-mail|api-fingerprint|update-check|approve) ok=1 ;;
     config) [ "${a[1]:-}" = set ] && [ "${#a[@]}" = 2 ] && ok=1 ;;
   esac
   [ "$ok" = 1 ] || { json_err "not allowed"; exit 1; }
@@ -3016,6 +3111,7 @@ dispatch(){
     ui-update)   cmd_ui_update ;;
     ui-remove)   cmd_ui_remove ;;
     remote)      cmd_remote ;;
+    approve)     shift; cmd_approve "$@" ;;
     help|-h|--help) usage ;;
     *)           usage; exit 1 ;;
   esac
